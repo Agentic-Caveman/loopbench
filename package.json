@@ -1,0 +1,10 @@
+{
+  "name": "loopbench",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Cross-harness long-tool-loop benchmark for local agent apps. File-evidence scoring; no harness grades itself.",
+  "scripts": {
+    "selftest": "bun loopbench.mjs selftest"
+  }
+}
