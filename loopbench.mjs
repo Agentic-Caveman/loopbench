@@ -136,13 +136,26 @@ function scoreWorkspace(root, args = {}) {
   // Timing, from file mtimes against the start stamp.
   const startMs = Date.parse(meta.startedUtc ?? meta.initUtc);
   const finalMs = mtimeMs(root, gen.finalArtifact);
-  const artifactTimes = [...gen.cadenceArtifacts, gen.finalArtifact]
-    .map((rel) => mtimeMs(root, rel))
-    .filter((t) => t !== null)
-    .sort((a, b) => a - b);
+  const roundTenth = (n) => Math.round(n * 10) / 10;
+  const declaredArtifactOrder = [...gen.cadenceArtifacts, gen.finalArtifact];
+  // Sort by mtime; ties broken by the task's declared artifact order so
+  // cadence is deterministic even when a filesystem's mtime resolution is
+  // too coarse to distinguish two writes.
+  const artifactObservations = declaredArtifactOrder
+    .map((rel, declaredIndex) => ({ rel, ms: mtimeMs(root, rel), declaredIndex }))
+    .filter((o) => o.ms !== null)
+    .sort((a, b) => a.ms - b.ms || a.declaredIndex - b.declaredIndex);
+  const artifactTimes = artifactObservations.map((o) => o.ms);
   const gaps = artifactTimes.slice(1).map((t, i) => (t - artifactTimes[i]) / 1000);
   const spanSeconds = artifactTimes.length >= 2 ? (artifactTimes[artifactTimes.length - 1] - artifactTimes[0]) / 1000 : null;
   const scriptedBurst = artifactTimes.length >= 10 && spanSeconds !== null && spanSeconds < 2;
+  const cadence = !Number.isNaN(startMs)
+    ? artifactObservations.map((o, i) => ({
+        artifact: o.rel,
+        elapsedSeconds: roundTenth((o.ms - startMs) / 1000),
+        gapSeconds: i === 0 ? null : roundTenth((o.ms - artifactObservations[i - 1].ms) / 1000),
+      }))
+    : [];
 
   const record = {
     loopbench: VERSION,
@@ -163,6 +176,7 @@ function scoreWorkspace(root, args = {}) {
       medianStepGapSeconds: median(gaps) !== null ? Math.round(median(gaps) * 10) / 10 : null,
       maxStallSeconds: gaps.length > 0 ? Math.round(Math.max(...gaps) * 10) / 10 : null,
       artifactsObserved: artifactTimes.length,
+      cadence,
     },
     flags: {
       scriptedBurst,
@@ -301,6 +315,23 @@ async function cmdSelftest() {
         failures++;
       } else {
         console.log(`PASS ${task.id} (oracle solve = 100%, empty = ${before.record.correctnessPct}%)`);
+      }
+
+      // Cadence contract: ordered, one entry per observed artifact, first
+      // entry has no gap, and the stored aggregate max agrees with the
+      // largest per-entry gap.
+      const cadence = after.record.timing.cadence;
+      const cadenceOk = Array.isArray(cadence)
+        && cadence.length === after.record.timing.artifactsObserved
+        && cadence.every((c) => typeof c.artifact === "string" && typeof c.elapsedSeconds === "number")
+        && (cadence.length === 0 || cadence[0].gapSeconds === null)
+        && cadence.slice(1).every((c) => typeof c.gapSeconds === "number")
+        && (after.record.timing.maxStallSeconds === null
+          || Math.abs(Math.max(...cadence.slice(1).map((c) => c.gapSeconds)) - after.record.timing.maxStallSeconds) < 0.05);
+      if (!cadenceOk) {
+        console.log(`FAIL ${task.id}: cadence contract violated`);
+        console.log(JSON.stringify(cadence, null, 2));
+        failures++;
       }
     } finally {
       rmSync(root, { recursive: true, force: true });
