@@ -24,6 +24,7 @@ import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir, homedir } from "node:os";
 import { normalizeNewlines } from "./lib/common.mjs";
+import { generateHtmlDashboard } from "./lib/html-generator.mjs";
 import * as relayLedger from "./tasks/relay-ledger.mjs";
 import * as patchParade from "./tasks/patch-parade.mjs";
 import * as factWeave from "./tasks/fact-weave.mjs";
@@ -90,9 +91,9 @@ function cmdInit(args) {
   console.log(`Workspace ready: ${dest}`);
   console.log(`\nNext steps:`);
   console.log(`  1. Open this directory as the project/workspace in the harness under test.`);
-  console.log(`  2. Immediately before sending the prompt, run:  loopbench start "${dest}"`);
+  console.log(`  2. Immediately before sending the prompt, run:  bun loopbench.mjs start "${dest}"`);
   console.log(`  3. Paste the contents of PROMPT.txt verbatim as the first and only message.`);
-  console.log(`  4. When the agent stops, run:  loopbench score "${dest}" --harness <name> --model <name>`);
+  console.log(`  4. When the agent stops, run:  bun loopbench.mjs score "${dest}" --harness <name> --model <name>`);
 }
 
 function loadMeta(root) {
@@ -135,7 +136,6 @@ function scoreWorkspace(root, args = {}) {
   // Timing, from file mtimes against the start stamp.
   const startMs = Date.parse(meta.startedUtc ?? meta.initUtc);
   const finalMs = mtimeMs(root, gen.finalArtifact);
-  const completed = finalMs !== null && result.correctnessPct > 0;
   const artifactTimes = [...gen.cadenceArtifacts, gen.finalArtifact]
     .map((rel) => mtimeMs(root, rel))
     .filter((t) => t !== null)
@@ -176,7 +176,7 @@ function scoreWorkspace(root, args = {}) {
       notes: args.notes ?? null,
     },
   };
-  return { record, completed };
+  return { record };
 }
 
 function cmdScore(args) {
@@ -203,13 +203,45 @@ function cmdScore(args) {
   console.log(`\nSaved: ${outPath}`);
 }
 
+function getAllResultRecords() {
+  const resultsDir = join(BENCH_DIR, "results");
+  if (!existsSync(resultsDir)) return [];
+  const records = [];
+  for (const entry of readdirSync(resultsDir)) {
+    const entryPath = join(resultsDir, entry);
+    if (statSync(entryPath).isDirectory()) {
+      for (const f of readdirSync(entryPath)) {
+        if (f.endsWith(".json")) {
+          try { records.push(JSON.parse(readFileSync(join(entryPath, f), "utf8"))); } catch {}
+        }
+      }
+    } else if (entry.endsWith(".json")) {
+      try { records.push(JSON.parse(readFileSync(entryPath, "utf8"))); } catch {}
+    }
+  }
+  return records;
+}
+
+function cmdExportHtml(args) {
+  const records = getAllResultRecords();
+  if (records.length === 0) fail("no results yet — run `score` first");
+  const html = generateHtmlDashboard(records);
+  const outPath = join(BENCH_DIR, "results.html");
+  writeFileSync(outPath, html, "utf8");
+  console.log(`Saved HTML dashboard: ${outPath}`);
+}
+
 function cmdReport(args) {
+  if (args.html) {
+    cmdExportHtml(args);
+  }
   const resultsDir = join(BENCH_DIR, "results");
   if (!existsSync(resultsDir)) fail("no results yet — run `score` first");
   const records = [];
   for (const taskDir of readdirSync(resultsDir)) {
     if (args.task && taskDir !== args.task) continue;
     const dir = join(resultsDir, taskDir);
+    if (!statSync(dir).isDirectory()) continue;
     for (const f of readdirSync(dir)) {
       if (f.endsWith(".json")) records.push(JSON.parse(readFileSync(join(dir, f), "utf8")));
     }
@@ -291,7 +323,8 @@ switch (command) {
   case "start": cmdStart(args); break;
   case "score": cmdScore(args); break;
   case "report": cmdReport(args); break;
+  case "export-html": cmdExportHtml(args); break;
   case "selftest": await cmdSelftest(); break;
   default:
-    fail(`unknown command "${command ?? ""}" (list | init | start | score | report | selftest)`);
+    fail(`unknown command "${command ?? ""}" (list | init | start | score | report | export-html | selftest)`);
 }
