@@ -1,6 +1,10 @@
-# LoopBench — cross-harness long-tool-loop benchmark
+<p align="center">
+  <img src="./logo.png" alt="LoopBench" width="720">
+</p>
 
-LoopBench measures how well **agent harnesses** (not models) sustain long tool
+**A neutral cross-harness benchmark for measuring how AI agents sustain long tool loops.**
+
+It measures how well **agent harnesses** (not models) sustain long tool
 loops. The same seeded task, the same prompt, and the same model are run inside
 each harness under test — Code Dweller, OpenClaw, Hermes Agent, OpenCode, or
 anything else that can open a directory and use file tools. Scoring happens
