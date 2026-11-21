@@ -39,4 +39,4 @@ without rendering it as a tiny square or repeating the product name beside it.
   - the duplicate `LoopBench Dashboard` title is absent;
   - the analytics subtitle remains.
 - Run the focused generator test.
-- Run `bun run selftest` and require all three benchmark tasks to pass.
+- Run `bun run selftest` and require all four benchmark tasks to pass.

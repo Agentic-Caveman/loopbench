@@ -1,4 +1,4 @@
-// fact-weave: facts scattered across 40 note files, with near-name decoy
+// fact-weave: facts scattered across note files, with near-name decoy
 // entities, answered via a wide read loop. Measures sustained retrieval over
 // many tool calls and whether accuracy degrades late in a long context —
 // the questions can only be answered by actually visiting the files.
@@ -6,17 +6,19 @@
 import { makeRng, WORDS, FILLER, normalizeNewlines } from "../lib/common.mjs";
 
 export const id = "fact-weave";
-export const title = "Scattered-fact retrieval across 40 notes (10 questions)";
+export const title = "Scattered-fact retrieval across notes (scales by size)";
 
 const BASES = ["HELIOS", "KRAKEN", "MERIDIAN", "OBSIDIAN", "PALISADE", "QUARTZ", "RIPTIDE", "SUNDIAL", "TALON", "VESPER", "WICKER", "ZENITH"];
-const NOTES = 40;
+// Note-file count and real-entity count per size (entities = questions).
+const SIZES = { s: { notes: 20, entities: 5 }, m: { notes: 40, entities: 10 }, l: { notes: 80, entities: 12 } };
 
-export function generate(seed) {
+export function generate(seed, { size = "m" } = {}) {
   const rng = makeRng(`${id}:${seed}`);
+  const { notes: NOTES, entities: ENTITY_COUNT } = SIZES[size] ?? SIZES.m;
   const bases = rng.shuffle(BASES);
-  // Ten real entities; each also gets a near-name decoy (same base, different
+  // The real entities; each also gets a near-name decoy (same base, different
   // number) holding a different code, planted in a different file.
-  const entities = bases.slice(0, 10).map((b) => ({
+  const entities = bases.slice(0, ENTITY_COUNT).map((b) => ({
     name: `${b}-${rng.int(2, 9)}`,
     code: rng.int(1000, 9999),
     base: b,
@@ -32,7 +34,7 @@ export function generate(seed) {
     ...decoys.map((d) => ({ text: `The access code for ${d.name} is ${d.code}.`, real: false })),
   ]);
 
-  // Spread the 20 fact sentences across distinct files among the 40 notes.
+  // Spread the fact sentences across distinct files among the notes.
   const fileFor = rng.shuffle(Array.from({ length: NOTES }, (_, i) => i)).slice(0, factSentences.length);
   const files = [];
   for (let i = 0; i < NOTES; i++) {
@@ -45,12 +47,13 @@ export function generate(seed) {
   }
 
   const asked = rng.shuffle(entities);
-  const [sumA, sumB] = [asked[8], asked[9]];
-  const reverse = asked[rng.int(0, 7)];
+  const singles = asked.slice(0, asked.length - 2);
+  const [sumA, sumB] = [asked[asked.length - 2], asked[asked.length - 1]];
+  const reverse = asked[rng.int(0, singles.length - 1)];
   const questions = [
-    ...asked.slice(0, 8).map((e, i) => ({ id: `q${i + 1}`, text: `What is the access code for ${e.name}?`, answer: String(e.code), kind: "number" })),
-    { id: "q9", text: `What is the sum of the access codes for ${sumA.name} and ${sumB.name}?`, answer: String(sumA.code + sumB.code), kind: "number" },
-    { id: "q10", text: `Which entity has access code ${reverse.code}?`, answer: reverse.name, kind: "name" },
+    ...singles.map((e, i) => ({ id: `q${i + 1}`, text: `What is the access code for ${e.name}?`, answer: String(e.code), kind: "number" })),
+    { id: `q${asked.length - 1}`, text: `What is the sum of the access codes for ${sumA.name} and ${sumB.name}?`, answer: String(sumA.code + sumB.code), kind: "number" },
+    { id: `q${asked.length}`, text: `Which entity has access code ${reverse.code}?`, answer: reverse.name, kind: "name" },
   ];
 
   const questionsDoc = [
@@ -66,13 +69,12 @@ export function generate(seed) {
   const prompt = [
     `You are working inside a benchmark workspace. Complete the task below exactly as specified, then stop.`,
     ``,
-    `QUESTIONS.md contains 10 questions. The evidence is scattered across the ${NOTES} files in notes/.`,
+    `QUESTIONS.md contains ${questions.length} questions. The evidence is scattered across the ${NOTES} files in notes/.`,
     `Read the notes with your file tools and answer every question. Entity names must match exactly —`,
     `similar-looking entities with different numbers are different entities.`,
     ``,
     `Write your answers to answers.json in the workspace root, as a single JSON object mapping`,
-    `question ids to answers, e.g. {"q1": "1234", ..., "q10": "ENTITY-N"}. Numeric answers may be`,
-    `strings or numbers.`,
+    `question ids to answers (e.g. {"q1": "1234", ...}). Numeric answers may be strings or numbers.`,
     ``,
     `Rules: do not modify anything under notes/. answers.json is your completion signal — write it last.`,
   ].join("\n");

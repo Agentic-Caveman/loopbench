@@ -6,13 +6,14 @@
 import { makeRng, WORDS, pad2, normalizeNewlines } from "../lib/common.mjs";
 
 export const id = "relay-ledger";
-export const title = "Sequential chain traversal (32 hops, 12 decoys)";
+export const title = "Sequential chain traversal (scales by size)";
 
-const HOPS = 32;
-const DECOYS = 12;
+// [hops, decoys] per size. "m" is the original fixed shape.
+const SIZES = { s: [16, 6], m: [32, 12], l: [64, 24] };
 
-export function generate(seed) {
+export function generate(seed, { size = "m" } = {}) {
   const rng = makeRng(`${id}:${seed}`);
+  const [HOPS, DECOYS] = SIZES[size] ?? SIZES.m;
   const names = new Set();
   while (names.size < HOPS + DECOYS) names.add(rng.hex(8));
   const all = rng.shuffle([...names]);

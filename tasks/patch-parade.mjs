@@ -7,7 +7,10 @@
 import { makeRng, WORDS, normalizeNewlines } from "../lib/common.mjs";
 
 export const id = "patch-parade";
-export const title = "20 targeted edits across trap-laden config files";
+export const title = "Targeted edits across trap-laden config files (scales by size)";
+
+// Number of manifest edits per size; the trap-file set is constant.
+const EDIT_TARGETS = { s: 10, m: 20, l: 40 };
 
 const KEYS = [
   "timeout", "retries", "endpoint", "cache_ttl", "log_level", "batch_size",
@@ -21,8 +24,9 @@ function renderFile(model) {
     .join("\n");
 }
 
-export function generate(seed) {
+export function generate(seed, { size = "m" } = {}) {
   const rng = makeRng(`${id}:${seed}`);
+  const editTarget = EDIT_TARGETS[size] ?? EDIT_TARGETS.m;
   const paths = [
     ...rng.shuffle(WORDS).slice(0, 9).map((w) => `src/${w}.conf`),
     "src/app config.conf",       // space in filename
@@ -73,7 +77,7 @@ export function generate(seed) {
     const m = models.find((x) => x.path === trap);
     addEdit(m, rng.int(0, m.sections.length - 1), 0);
   }
-  while (edits.length < 20) {
+  while (edits.length < editTarget) {
     const m = rng.pick(models);
     const sIdx = rng.int(0, m.sections.length - 1);
     const eIdx = rng.int(0, m.sections[sIdx].entries.length - 1);
