@@ -1,7 +1,7 @@
 {
   "name": "loopbench",
   "private": true,
-  "version": "1.1.0",
+  "version": "1.2.0",
   "license": "MIT",
   "type": "module",
   "description": "Cross-harness long-tool-loop benchmark for local agent apps. File-evidence scoring; no harness grades itself.",

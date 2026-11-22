@@ -66,19 +66,22 @@ repository:
 ## Design principle
 
 Every harness differs in transcripts, telemetry, and tool formats, but they all
-touch files. So the core metrics are derived from files and mtimes only:
+touch files. Correctness and completion come from the filesystem. Timing uses
+file mtimes relative to a start stamp written by the neutral LoopBench CLI:
 
 | metric | source |
 |---|---|
 | correctness (0–100) | task-specific verification of required artifacts |
 | completed | the task's completion-signal file exists |
-| wall seconds | `start` stamp → final artifact mtime |
-| first-output latency | `start` stamp → earliest required artifact mtime |
-| step cadence / max stall | mtime gaps across per-step artifacts written after `start` |
-| pre-existing artifacts | required artifacts whose mtime predates the run (untouched prior state) |
+| wall seconds | start stamp → final artifact mtime (time to final artifact, not session duration) |
+| first-output latency | start stamp → earliest required post-start artifact mtime |
+| step cadence / max stall | mtime gaps across per-step artifacts written after the start stamp |
+| pre-existing artifacts | observed required artifacts whose mtime is at or before the stamp; excluded from cadence aggregates |
 | scripted-burst flag | ≥10 post-start artifacts landing inside a 2-second span |
 | tamper flag | read-only input files modified |
 | meta flag | `.loopbench/meta.json` modified after the start stamp — treat wall time as untrusted |
+| no-start flag | no valid start stamp; if absent, init time is used as an upper bound |
+| start-unverified flag | invalid stamp or missing provenance, different or unidentified paste/send windows for `arm`, or a non-seeded artifact predating the stamp |
 
 Harness-side telemetry (tool-call count, malformed calls, repaired calls) is
 recorded as optional `--tool-calls / --malformed-calls / --repaired-calls`
@@ -153,13 +156,49 @@ Results are saved locally under `results/<task>/` and ignored by Git. They are
 **not uploaded or published** by LoopBench. Each record contains its suite
 version; workspaces live outside this repository. To view a local dashboard,
 run `bun loopbench.mjs export-html` and open `results.html` with the adjacent
-`logo.png` file available.
+`logo.png` file available. Re-export older dashboard files before importing new
+results: each export embeds the timing rules from the version that generated it.
 
 Steps 2–5 can be automated from inside a harness you control — a Code Dweller
 command, an OpenCode plugin, or any headless CLI. Integrations stamp, inject
 `PROMPT.txt` byte-verbatim, wait exactly one attempt, and report telemetry via
 flags or a `.loopbench/telemetry.json` sidecar; records carry `initiatedBy`
 provenance either way. See `docs/harness-integration.md`.
+
+### Experimental Windows protocol: `arm`
+
+After `init`, the initiating agent starts this command **in the background**
+from the neutral LoopBench checkout, outside the workspace, and relays the
+`WAITING` instructions. This replaces `start` and the usual manual `score`:
+
+```sh
+bun loopbench.mjs arm "<workspace-dir>" --window 60 --idle-timeout 600 --harness code-dweller --model my-model
+```
+
+The controller copies `PROMPT.txt` to the Windows clipboard and verifies its
+bytes by reading it back. In a fresh harness session rooted at the workspace,
+press **Ctrl+V** to paste, then **Enter** or **Ctrl+Enter** to send, whichever
+actually submits in that harness. Shift+Enter does not count. Do not edit the
+prompt, run any LoopBench command, or interact again after sending. Use the
+same Windows desktop as the controller. Run the four tasks one at a time,
+with a fresh workspace, harness session, and `arm` process for each.
+
+After a valid paste, send within `--window` seconds. If the window expires,
+clear the unsent draft before pasting again. If no valid paste arrives during
+`--idle-timeout` seconds in `WAITING`, the controller exits nonzero without a
+start stamp. At send, key polling stops. The controller waits for the task's
+final artifact and about five seconds of workspace quiet, then scores and
+prints the result path (`--no-score` still waits, but skips scoring). A
+post-start idle timeout leaves the stamp intact and writes no score.
+
+`flags.startSource: "keypress"` timestamps an **observed send keystroke**, not
+confirmed provider receipt. Windows polling can miss very short taps, and the
+foreground window is evidence, not proof that the harness accepted the prompt.
+A change of window handle or process ID, or missing window identity, flags the
+start; a title change alone does not. Time to final artifact is **not session
+duration**. This is an experimental personal benchmarking tool, not a
+certification. The manual `start` command records `flags.startSource: "manual"`
+in the score and remains available on all supported platforms.
 
 ## Fairness rules
 
@@ -170,9 +209,10 @@ provenance either way. See `docs/harness-integration.md`.
   and computes the speed index (fastest eligible completed run = 100) within
   a cohort only. Keep the machine and other settings fixed yourself; recorded
   model identifiers alone cannot prove an otherwise identical setup.
-- Run `start` right before sending, not at init — otherwise wall time absorbs
-  your setup time and the run is flagged `no-start`.
-- Don't touch `.loopbench/` after `start`. The workspace meta carries the
+- Use either `arm` or `start` once. If using `start`, run it right before
+  sending, not at init. A missing stamp falls back to init time and is flagged
+  `no-start`; a bad or unverifiable stamp does not qualify for timing comparisons.
+- Don't touch `.loopbench/meta.json` after the stamp. The workspace meta carries the
   clock stamp, and a `meta` flag means it was modified mid-run — the record
   still scores, but its wall time must not be used for comparisons.
 - A run that ends without the completion-signal file scores whatever partial
@@ -181,8 +221,8 @@ provenance either way. See `docs/harness-integration.md`.
 - The `burst` flag means the agent wrote a script to mass-produce artifacts
   instead of working the loop — the run is still scored, but it did not
   measure a tool loop; treat it as a separate lane. `burst`, `tamper`, `meta`,
-  and `no-start` runs still show correctness but are excluded from timing
-  rankings and head-to-head timing deltas.
+  `no-start`, and `start-unverified` runs still show correctness but are
+  excluded from timing rankings and head-to-head timing deltas.
 
 ## License
 
@@ -219,5 +259,8 @@ free to scale task length. Any change that alters any generator's byte output
 
 If your task pre-seeds agent-facing artifacts (partial progress, prior
 attempts), put them in `files` and list them in `cadenceArtifacts`: the scorer
-automatically detects which ones were written before `start` and reports them
-as `timing.preExistingArtifacts` instead of polluting cadence aggregates.
+automatically marks files at or before the start stamp as `preStart` and
+reports their count as `timing.preExistingArtifacts`. A strictly earlier
+mtime on a cadence or final artifact not listed in generated `files` marks
+the start as unverified. Generated paths are exempt; their mtime alone cannot
+distinguish the original seed from an edit to that file.

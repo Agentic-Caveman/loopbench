@@ -11,6 +11,7 @@
 //   bun loopbench.mjs list
 //   bun loopbench.mjs init  --task relay-ledger --label code-dweller-run --seed 7
 //   bun loopbench.mjs start <workspace>
+//   bun loopbench.mjs arm <workspace> [--harness x --model y] (Windows)
 //   bun loopbench.mjs score <workspace> --harness code-dweller --model my-model
 //   bun loopbench.mjs report [--task relay-ledger]
 //   bun loopbench.mjs compare <label-a> <label-b> [--task relay-ledger]
@@ -20,11 +21,13 @@
 // outside any harness's repo, so the agent under test never has the generator
 // or scorer source sitting in a parent directory of its project root.
 
-import { mkdirSync, writeFileSync, readFileSync, existsSync, statSync, readdirSync, mkdtempSync, rmSync } from "node:fs";
-import { join, dirname, resolve } from "node:path";
+import { mkdirSync, writeFileSync, readFileSync, existsSync, statSync, readdirSync, mkdtempSync, rmSync, realpathSync } from "node:fs";
+import { join, dirname, resolve, relative, isAbsolute, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir, homedir } from "node:os";
-import { normalizeNewlines, cohortIdentity, isComparableTiming } from "./lib/common.mjs";
+import { normalizeNewlines, cohortIdentity, isComparableTiming, timingFlagLabels } from "./lib/common.mjs";
+import { createArm, keypressWindowVerified, POLL_MS } from "./lib/arm.mjs";
+import { waitForCompletion, workspaceSnapshot } from "./lib/arm-completion.mjs";
 import { generateHtmlDashboard } from "./lib/html-generator.mjs";
 import * as relayLedger from "./tasks/relay-ledger.mjs";
 import * as patchParade from "./tasks/patch-parade.mjs";
@@ -32,7 +35,7 @@ import * as factWeave from "./tasks/fact-weave.mjs";
 import * as resumeWreck from "./tasks/resume-wreck.mjs";
 
 const BENCH_DIR = dirname(fileURLToPath(import.meta.url));
-const VERSION = "1.1.0";
+const VERSION = "1.2.0";
 const SIZES = ["s", "m", "l"];
 const TASKS = new Map([relayLedger, patchParade, factWeave, resumeWreck].map((t) => [t.id, t]));
 const META_REL = ".loopbench/meta.json";
@@ -75,6 +78,7 @@ function cmdList() {
   for (const t of TASKS.values()) console.log(`  ${t.id.padEnd(14)} ${t.title}`);
   console.log("\nSizes: --size s|m|l scales task length (default m). Cohorts are per task+version+seed+size.");
   console.log("Protocol: init -> open workspace in the harness -> start -> paste PROMPT.txt -> score");
+  console.log("Experimental Windows alternative: arm observes paste/send and scores after the final artifact settles.");
   console.log("Decision:  bun loopbench.mjs compare <label-a> <label-b>  — head-to-head across shared cohorts");
 }
 
@@ -101,6 +105,7 @@ function cmdInit(args) {
   console.log(`  2. Immediately before sending the prompt, run:  bun loopbench.mjs start "${dest}"`);
   console.log(`  3. Paste the contents of PROMPT.txt verbatim as the first and only message.`);
   console.log(`  4. When the agent stops, run:  bun loopbench.mjs score "${dest}" --harness <name> --model <name>`);
+  console.log(`  Windows alternative to steps 2–4 (experimental): bun loopbench.mjs arm "${dest}" --harness <name> --model <name>`);
 }
 
 function loadMeta(root) {
@@ -119,8 +124,76 @@ function cmdStart(args) {
   const root = resolve(args._[0] ?? fail("usage: start <workspace-dir>"));
   const meta = loadMeta(root);
   meta.startedUtc = new Date().toISOString();
+  meta.startSource = "manual";
+  delete meta.startWindow;
   writeWorkspaceFile(root, META_REL, JSON.stringify(meta, null, 2));
   console.log(`Clock started for ${meta.task} (${meta.label}). Paste PROMPT.txt into the harness now.`);
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function durationMs(value, flag, fallback) {
+  if (value === undefined) return fallback * 1000;
+  const ms = typeof value === "string" ? Number(value) * 1000 : NaN;
+  if (!Number.isFinite(ms) || ms <= 0) fail(`--${flag} must be a positive number of seconds`);
+  return ms;
+}
+
+async function cmdArm(args) {
+  if (process.platform !== "win32") fail("arm is experimental and only supported on Windows (win32)");
+  if (args._.length !== 1) fail("usage: arm <workspace-dir> [--window 60] [--idle-timeout 600] [--harness X --model Y] [--no-score]");
+  const windowMs = durationMs(args.window, "window", 60);
+  const idleMs = durationMs(args["idle-timeout"], "idle-timeout", 600);
+  for (const flag of ["harness", "model"]) {
+    if (args[flag] !== undefined && (typeof args[flag] !== "string" || !args[flag].trim())) fail(`--${flag} requires a name`);
+  }
+  if (args["no-score"] !== undefined && args["no-score"] !== true) fail("--no-score does not take a value");
+
+  const root = realpathSync(resolve(args._[0]));
+  const contains = (path) => {
+    const rel = relative(root, realpathSync(path));
+    return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`));
+  };
+  if (contains(process.cwd()) || contains(BENCH_DIR)) fail("run arm from the neutral LoopBench checkout outside the benchmark workspace");
+  const meta = loadMeta(root);
+  if (meta.startedUtc != null) fail("arm requires a fresh workspace without a start stamp; no new start was recorded");
+  const task = TASKS.get(meta.task) ?? fail(`workspace names unknown task: ${meta.task}`);
+  const { finalArtifact } = task.generate(meta.seed, { size: meta.size ?? "m" });
+  const promptBytes = readFileSync(join(root, "PROMPT.txt"));
+
+  const { openWindowsArm } = await import("./lib/windows-arm.mjs");
+  const desktop = openWindowsArm();
+  let stamp = null;
+  try {
+    desktop.writeClipboard(promptBytes);
+    const roundTrip = desktop.readClipboard();
+    if (!roundTrip || !promptBytes.equals(roundTrip)) throw new Error("PROMPT.txt clipboard verification failed; no start was recorded");
+    const arm = createArm({
+      ...desktop, now: () => performance.now(), wallNow: Date.now,
+      promptBytes, windowMs, idleMs, onStatus: (message) => console.log(message),
+      writeStamp(fields) {
+        const current = loadMeta(root);
+        if (current.startedUtc != null) throw new Error("workspace already has a start stamp; arm did not overwrite it");
+        writeWorkspaceFile(root, META_REL, JSON.stringify({ ...current, ...fields }, null, 2));
+      },
+    });
+    console.log(`WAITING (${meta.task} / ${meta.label}): PROMPT.txt copied and verified. Focus the fresh harness session, paste with Ctrl+V, then send with Enter or Ctrl+Enter. No LoopBench command is needed.`);
+    while (!stamp) {
+      stamp = arm.poll();
+      if (!stamp) await sleep(POLL_MS);
+    }
+  } finally {
+    desktop.close();
+  }
+  console.log(`Start recorded: ${stamp.startedUtc} (observed send keystroke; provider receipt not confirmed).`);
+  if (!keypressWindowVerified(stamp.startWindow)) console.log("FLAG          start-unverified — paste/send foreground window differed or could not be identified");
+  console.log(`Waiting for ${finalArtifact} and about 5 seconds of workspace quiet${args["no-score"] ? " (auto-score disabled)" : " before scoring"}.`);
+  await waitForCompletion({
+    snapshot: () => workspaceSnapshot(root), finalExists: () => existsSync(join(root, finalArtifact)),
+    now: () => performance.now(), sleep, idleMs, finalArtifact,
+  });
+  if (args["no-score"]) console.log(`Final artifact settled: ${join(root, finalArtifact)}. No score was written (--no-score).`);
+  else cmdScore({ ...args, _: [root], "initiated-by": "keypress-controller" });
 }
 
 function median(nums) {
@@ -148,14 +221,17 @@ function scoreWorkspace(root, args = {}) {
 
   // Clock integrity: meta.json is inside the workspace, so the agent could in
   // principle edit it (e.g. backdate startedUtc or otherwise fudge evidence).
-  // `start` writes meta right at stamp time, so any mtime meaningfully later
+  // Both start and arm write meta right at stamp time, so any mtime meaningfully later
   // than the stamp means something touched it afterwards. Flagged, not fatal —
   // but a meta-flagged run should not be trusted for wall-time comparisons.
-  const startMs = Date.parse(meta.startedUtc ?? meta.initUtc);
+  const rawStartMs = typeof meta.startedUtc === "string" ? Date.parse(meta.startedUtc) : NaN;
+  const usedStartStamp = Number.isFinite(rawStartMs);
+  const startMs = usedStartStamp ? rawStartMs : meta.startedUtc == null ? Date.parse(meta.initUtc) : NaN;
+  const startSource = meta.startSource === "manual" || meta.startSource === "keypress" ? meta.startSource : null;
   let metaModifiedAfterStart = false;
   try {
     const metaMtime = statSync(join(root, META_REL)).mtimeMs;
-    metaModifiedAfterStart = Boolean(meta.startedUtc) && !Number.isNaN(startMs) && metaMtime - startMs > 2000;
+    metaModifiedAfterStart = usedStartStamp && metaMtime - startMs > 2000;
   } catch { /* stat failed: leave flag unset */ }
 
   // Timing, from file mtimes against the start stamp.
@@ -174,6 +250,12 @@ function scoreWorkspace(root, args = {}) {
   // the cadence trace flagged `preStart`, but are excluded from every
   // aggregate — gaps, stalls, burst detection — which describe THIS loop.
   const postStart = artifactObservations.filter((o) => o.ms > startMs);
+  // The temporal pre-start set alone doesn't distinguish seeded files from
+  // late stamps. Generated paths are the explicit exemption (including the
+  // partial resume-wreck ledger and patch-parade's editable input files).
+  const lateStamp = usedStartStamp && artifactObservations.some((o) => o.ms < startMs && !generated.has(o.rel));
+  const startUnverified = (meta.startedUtc != null && (!usedStartStamp || startSource === null))
+    || (startSource === "keypress" && !keypressWindowVerified(meta.startWindow)) || lateStamp;
   const artifactTimes = postStart.map((o) => o.ms);
   const gaps = artifactTimes.slice(1).map((t, i) => (t - artifactTimes[i]) / 1000);
   const spanSeconds = artifactTimes.length >= 2 ? (artifactTimes[artifactTimes.length - 1] - artifactTimes[0]) / 1000 : null;
@@ -202,6 +284,7 @@ function scoreWorkspace(root, args = {}) {
     failures: result.checks.slice(0, 25),
     timing: {
       startedUtc: meta.startedUtc ?? null,
+      startWindow: startSource === "keypress" ? meta.startWindow ?? null : null,
       wallSeconds: finalMs !== null && !Number.isNaN(startMs) ? Math.round((finalMs - startMs) / 100) / 10 : null,
       firstArtifactSeconds: artifactTimes.length > 0 && !Number.isNaN(startMs) ? Math.round((artifactTimes[0] - startMs) / 100) / 10 : null,
       medianStepGapSeconds: median(gaps) !== null ? Math.round(median(gaps) * 10) / 10 : null,
@@ -214,7 +297,9 @@ function scoreWorkspace(root, args = {}) {
       scriptedBurst,
       inputsModified,
       metaModifiedAfterStart,
-      usedStartStamp: Boolean(meta.startedUtc),
+      usedStartStamp,
+      startSource,
+      startUnverified,
     },
     initiatedBy: typeof args["initiated-by"] === "string" && args["initiated-by"].trim()
       ? args["initiated-by"].trim()
@@ -269,7 +354,11 @@ function cmdScore(args) {
   console.log(`\n=== LoopBench: ${record.task} / ${record.label} ===`);
   console.log(`correctness   ${record.correctnessPct}%   ${JSON.stringify(record.detail)}`);
   console.log(`completed     ${record.completed}`);
-  console.log(`wall          ${record.timing.wallSeconds ?? "n/a"}s (start stamp: ${record.flags.usedStartStamp ? "yes" : "NO — init time used, treat wall as upper bound"})`);
+  const startLabel = record.flags.usedStartStamp ? record.flags.startSource ?? "unknown source"
+    : record.timing.startedUtc == null ? "NO — init time used, treat wall as upper bound" : "INVALID";
+  console.log(`wall          ${record.timing.wallSeconds ?? "n/a"}s (start stamp: ${startLabel})`);
+  if (!record.flags.usedStartStamp) console.log("FLAG          no-start — no valid start stamp; excluded from timing comparisons");
+  if (record.flags.startUnverified) console.log("FLAG          start-unverified — start evidence could not be verified; excluded from timing comparisons");
   console.log(`first output  ${record.timing.firstArtifactSeconds ?? "n/a"}s   median step gap ${record.timing.medianStepGapSeconds ?? "n/a"}s   max stall ${record.timing.maxStallSeconds ?? "n/a"}s`);
   if (record.flags.scriptedBurst) console.log(`FLAG          artifacts appeared in a <2s burst — likely scripted, not a tool loop`);
   if (record.flags.inputsModified > 0) console.log(`FLAG          ${record.flags.inputsModified} read-only input file(s) were modified`);
@@ -345,12 +434,7 @@ function cmdReport(args) {
          - (isComparableTiming(b) ? b.timing.wallSeconds : Infinity));
     for (const r of sorted) {
       const speedIdx = isComparableTiming(r) && fastest ? Math.round((fastest / r.timing.wallSeconds) * 100) : "-";
-      const flags = [
-        r.flags.scriptedBurst ? "burst" : null,
-        r.flags.inputsModified ? "tamper" : null,
-        r.flags.metaModifiedAfterStart ? "meta" : null,
-        !r.flags.usedStartStamp ? "no-start" : null,
-      ].filter(Boolean).join(",") || "-";
+      const flags = timingFlagLabels(r).join(",") || "-";
       console.log(`| ${r.label} | ${r.harness ?? "-"} | ${r.model ?? "-"} | ${r.correctnessPct} | ${r.completed ? "yes" : "no"} | ${r.timing.wallSeconds ?? "-"} | ${speedIdx} | ${r.timing.medianStepGapSeconds ?? "-"} | ${r.harnessTelemetry.toolCalls ?? "-"} | ${r.harnessTelemetry.repairedCalls ?? "-"} | ${flags} |`);
     }
   }
@@ -410,12 +494,7 @@ function cmdCompare(args) {
     const stallDelta = comparable && a.timing?.maxStallSeconds != null && b.timing?.maxStallSeconds != null && a.timing.maxStallSeconds > 0
       ? Math.round(((b.timing.maxStallSeconds - a.timing.maxStallSeconds) / a.timing.maxStallSeconds) * 1000) / 10
       : null;
-    const flagsOf = (r) => [
-      r.flags.scriptedBurst ? "burst" : null,
-      r.flags.inputsModified ? "tamper" : null,
-      r.flags.metaModifiedAfterStart ? "meta" : null,
-      !r.flags.usedStartStamp ? "no-start" : null,
-    ].filter(Boolean).join(",") || "-";
+    const flagsOf = (r) => timingFlagLabels(r).join(",") || "-";
     const callsOf = (r) => (r.harnessTelemetry.toolCalls != null ? String(r.harnessTelemetry.toolCalls) : "-");
     const repairedOf = (r) => (r.harnessTelemetry.repairedCalls != null ? String(r.harnessTelemetry.repairedCalls) : "-");
     const fmtPct = (n) => `${n > 0 ? "+" : ""}${Math.round(n * 10) / 10}`;
@@ -452,10 +531,7 @@ function cmdCompare(args) {
       if (b.timing.wallSeconds <= a.timing.wallSeconds) tally.fasterB++; else tally.fasterA++;
     }
     for (const [label, r] of [[labelA, a], [labelB, b]]) {
-      if (r.flags.scriptedBurst) flagTally[label].burst = (flagTally[label].burst ?? 0) + 1;
-      if (r.flags.inputsModified) flagTally[label].tamper = (flagTally[label].tamper ?? 0) + 1;
-      if (r.flags.metaModifiedAfterStart) flagTally[label].meta = (flagTally[label].meta ?? 0) + 1;
-      if (!r.flags.usedStartStamp) flagTally[label]["no-start"] = (flagTally[label]["no-start"] ?? 0) + 1;
+      for (const flag of timingFlagLabels(r)) flagTally[label][flag] = (flagTally[label][flag] ?? 0) + 1;
     }
   }
   const flagStr = (label) => Object.entries(flagTally[label]).map(([k, n]) => `${n}×${k}`).join(", ") || "none";
@@ -514,7 +590,7 @@ async function cmdSelftest() {
           initUtc: new Date().toISOString(),
         }));
         const before = scoreWorkspace(root);
-        if (before.record.completed || before.record.correctnessPct > 5) {
+        if (before.record.completed || before.record.correctnessPct > 5 || before.record.flags.usedStartStamp) {
           console.log(`FAIL ${task.id} [${size}]: bare workspace scored ${before.record.correctnessPct}% completed=${before.record.completed}`);
           failures++;
         }
@@ -527,11 +603,11 @@ async function cmdSelftest() {
         // `start`: stamping now makes everything written at init pre-existing.
         writeWorkspaceFile(root, META_REL, JSON.stringify({
           loopbench: VERSION, task: task.id, seed: "selftest", size, label: "selftest",
-          initUtc: new Date().toISOString(), startedUtc: new Date().toISOString(),
+          initUtc: new Date().toISOString(), startedUtc: new Date().toISOString(), startSource: "manual",
         }));
         const wrecked = scoreWorkspace(root);
-        if (wrecked.record.completed) {
-          console.log(`FAIL ${task.id} [${size}]: unattempted workspace marked completed`);
+        if (wrecked.record.completed || wrecked.record.flags.startUnverified) {
+          console.log(`FAIL ${task.id} [${size}]: unattempted workspace completed=${wrecked.record.completed} startUnverified=${wrecked.record.flags.startUnverified}`);
           failures++;
         }
         if (task.id === "resume-wreck" && !(wrecked.record.correctnessPct > 0 && wrecked.record.correctnessPct < 100)) {
@@ -553,7 +629,10 @@ async function cmdSelftest() {
         const ok = after.record.completed
           && Math.abs(after.record.correctnessPct - 100) < 0.01
           && after.record.flags.inputsModified === 0
-          && !after.record.flags.metaModifiedAfterStart;
+          && !after.record.flags.metaModifiedAfterStart
+          && after.record.flags.usedStartStamp
+          && after.record.flags.startSource === "manual"
+          && !after.record.flags.startUnverified;
         if (!ok) {
           console.log(`FAIL ${task.id} [${size}]: perfect solve scored ${after.record.correctnessPct}% completed=${after.record.completed} tamper=${after.record.flags.inputsModified} meta=${after.record.flags.metaModifiedAfterStart}`);
           console.log(JSON.stringify(after.record.failures.slice(0, 5), null, 2));
@@ -601,11 +680,14 @@ switch (command) {
   case "list": cmdList(); break;
   case "init": cmdInit(args); break;
   case "start": cmdStart(args); break;
+  case "arm":
+    try { await cmdArm(args); } catch (err) { fail(`arm: ${err.message}`); }
+    break;
   case "score": cmdScore(args); break;
   case "report": cmdReport(args); break;
   case "compare": cmdCompare(args); break;
   case "export-html": cmdExportHtml(args); break;
   case "selftest": await cmdSelftest(); break;
   default:
-    fail(`unknown command "${command ?? ""}" (list | init | start | score | report | compare | export-html | selftest)`);
+    fail(`unknown command "${command ?? ""}" (list | init | start | arm | score | report | compare | export-html | selftest)`);
 }
