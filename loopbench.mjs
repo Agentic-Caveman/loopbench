@@ -396,6 +396,7 @@ function cmdExportHtml(args) {
   const outPath = join(BENCH_DIR, "results.html");
   writeFileSync(outPath, html, "utf8");
   console.log(`Saved HTML dashboard: ${outPath}`);
+  console.warn("Local use only: keep results.html private. It embeds all exported results, including any window titles and telemetry notes. Filters only hide data.");
 }
 
 function cmdReport(args) {
@@ -518,7 +519,7 @@ function cmdCompare(args) {
   }
 
   // Cohort-level verdict summary.
-  const tally = { correctA: 0, correctB: 0, ties: 0, fasterA: 0, fasterB: 0, comparableWalls: 0 };
+  const tally = { correctA: 0, correctB: 0, ties: 0, fasterA: 0, fasterB: 0, wallTies: 0 };
   const wallDeltas = [];
   const flagTally = { [labelA]: {}, [labelB]: {} };
   for (const [, a, b] of shared) {
@@ -526,9 +527,11 @@ function cmdCompare(args) {
     if (Math.abs(d) < 0.05) tally.ties++;
     else if (d > 0) tally.correctB++; else tally.correctA++;
     if (isComparableTiming(a) && isComparableTiming(b)) {
-      tally.comparableWalls++;
-      wallDeltas.push((b.timing.wallSeconds - a.timing.wallSeconds) / a.timing.wallSeconds);
-      if (b.timing.wallSeconds <= a.timing.wallSeconds) tally.fasterB++; else tally.fasterA++;
+      const wallA = a.timing.wallSeconds, wallB = b.timing.wallSeconds;
+      wallDeltas.push((wallB - wallA) / wallA);
+      if (wallA === wallB) tally.wallTies++;
+      else if (wallA < wallB) tally.fasterA++;
+      else tally.fasterB++;
     }
     for (const [label, r] of [[labelA, a], [labelB, b]]) {
       for (const flag of timingFlagLabels(r)) flagTally[label][flag] = (flagTally[label][flag] ?? 0) + 1;
@@ -541,9 +544,9 @@ function cmdCompare(args) {
   console.log(`summary over ${shared.length} shared cohort(s):`);
   console.log(`  completion   ${labelA} ${shared.filter(([, a]) => a.completed).length}/${shared.length} · ${labelB} ${shared.filter(([, , b]) => b.completed).length}/${shared.length}`);
   console.log(`  correctness  ${labelA} higher in ${tally.correctA} · tie ${tally.ties} · ${labelB} higher in ${tally.correctB}`);
-  if (tally.comparableWalls > 0 && avgWallDeltaPct !== null) {
+  if (avgWallDeltaPct !== null) {
     const leader = tally.fasterA === tally.fasterB ? "even" : tally.fasterA > tally.fasterB ? labelA : labelB;
-    console.log(`  wall time    ${leader} (${tally.fasterA}–${tally.fasterB}) · avg Δ(B−A) ${avgWallDeltaPct > 0 ? "+" : ""}${avgWallDeltaPct}%`);
+    console.log(`  wall time    ${leader} (${tally.fasterA}–${tally.fasterB}) · ties ${tally.wallTies} · avg Δ(B−A) ${avgWallDeltaPct > 0 ? "+" : ""}${avgWallDeltaPct}%`);
   } else {
     console.log(`  wall time    no cohort with comparable timing on both sides`);
   }

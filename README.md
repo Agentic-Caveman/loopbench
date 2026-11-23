@@ -156,8 +156,13 @@ Results are saved locally under `results/<task>/` and ignored by Git. They are
 **not uploaded or published** by LoopBench. Each record contains its suite
 version; workspaces live outside this repository. To view a local dashboard,
 run `bun loopbench.mjs export-html` and open `results.html` with the adjacent
-`logo.png` file available. Re-export older dashboard files before importing new
-results: each export embeds the timing rules from the version that generated it.
+`logo.png` file available. Re-export older dashboards to pick up comparison fixes:
+each export embeds the rules from the version that generated it.
+
+**Keep `results.html` private.** The file embeds every saved result at export
+time, including any recorded window titles and telemetry notes. Filters only
+change what you see; they do not remove data from the file. For a public demo,
+use synthetic results in a separate checkout.
 
 Steps 2–5 can be automated from inside a harness you control — a Code Dweller
 command, an OpenCode plugin, or any headless CLI. Integrations stamp, inject
