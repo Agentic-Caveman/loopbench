@@ -10,7 +10,7 @@ results or rank harnesses globally.
 
 It measures how well **agent harnesses** (not models) sustain long tool
 loops. The same seeded task, the same prompt, and the same model are run inside
-each harness under test — Code Dweller, OpenClaw, Hermes Agent, OpenCode, or
+each harness under test — [Code Dweller](https://github.com/Agentic-Caveman/Code-Dweller), OpenClaw, Hermes Agent, OpenCode, or
 anything else that can open a directory and use file tools. Scoring happens
 **outside every harness**, from the filesystem end-state of a sandbox
 workspace, so no harness grades itself — and results stay directly comparable
